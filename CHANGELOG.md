@@ -1,5 +1,9 @@
 # Changelog
 
+## 3.1
+
+- Fixed an issue where RK3288 booted from eMMC instead of returning to Maskrom after DDR detection or soldering tests when a bootable image was present on eMMC.
+
 ## 3.0
 
 The release is a major one for one reason: **two of the GUI's three verdict paths
