@@ -10,8 +10,9 @@ case "$archive" in
     *-macos.tar.gz)
         shasum -a 256 -c "$archive.sha256"
         tar -xzf "$archive" -C "$tmp"
-        lipo -verify_arch arm64 x86_64 "$cli"
+        lipo "$cli" -verify_arch arm64 x86_64
         codesign --verify "$cli"
+        arch -x86_64 "$cli" --help | grep -- '--usb-address'
         ;;
     *-linux-*.tar.xz)
         sha256sum -c "$archive.sha256"
