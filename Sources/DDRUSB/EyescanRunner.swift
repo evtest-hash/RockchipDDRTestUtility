@@ -61,6 +61,8 @@ public actor EyescanRunner {
         ///        whether the next 0x471 boot download succeeds.
         /// false — only when the reboot was deliberately skipped.
         public let returnedToMaskrom: Bool?
+        /// Actual address of the returning board, if seen after the final reboot.
+        public let returnedAddress: UInt8?
     }
 
     /// End of the item's code region — an RK3568 constant, applied globally (see the
@@ -88,7 +90,10 @@ public actor EyescanRunner {
                     // board wedged rather than merely slow. Injectable so tests need not sleep.
                     stallSilence: TimeInterval = 5,
                     onProgress: (@Sendable (String) async -> Void)? = nil) async throws -> Outcome {
-        if !transport.isOpen { try transport.open(device: device) }
+        try transport.openIfNeeded(device: device)
+        // Training can re-enumerate an RK356x before the DTT is loaded. Check
+        // the final reset against the handle that actually ran the scan.
+        var dttDevice = device
 
         // Per-step wall-clock instrumentation (diagnostic; goes to stderr so the
         // CLI's --json stdout stays a pure JSON object — these timing marks are
@@ -124,11 +129,11 @@ public actor EyescanRunner {
                 do {
                     if transport.isOpen { try? transport.close() }
                     let devs = try transport.discoverDevices()
-                    guard let d = devs.first(where: { $0.productID == device.productID }) ?? devs.first else {
-                        throw DDRToolError.transportError("no maskrom device enumerated")
-                    }
+                    let matches = devs.filter { $0.deviceID == device.deviceID }
+                    guard matches.count == 1, let d = matches.first else { throw DDRToolError.noDevice }
                     try transport.open(device: d)
                     try transport.downloadBoot(item: dttItem, payload: ddrTestTool, lenientFinalChunk: true)
+                    dttDevice = d
                     booted = true
                     break
                 } catch {
@@ -345,7 +350,8 @@ public actor EyescanRunner {
                                : "device still producing — the item is just slower than the timeout"))
         }
 
-        var returnedToMaskrom: Bool? = nil
+        var returnedToMaskrom: Bool?
+        var returnedAddress: UInt8?
         if let rebootBin {
             // ALWAYS attempt it, even when the run stalled. An earlier version skipped the reboot
             // on a stalled run, reasoning that the payload is itself an item and a device stuck
@@ -371,9 +377,12 @@ public actor EyescanRunner {
                 catch { sent = "run returned \(error) (expected if the reset fired)" }
             }
             mark("④ reboot item: \(sent)" + (wedged ? "  [after a stall; device was \(answering ? "still answering" : "NOT answering")]" : ""))
-            returnedToMaskrom = await deviceReset(transport: transport, device: device)
+            let reset = await observeMaskromReset(transport: transport, device: dttDevice,
+                                                  attempts: 200, intervalMs: 30)
+            returnedToMaskrom = reset.observed ? true : nil
+            returnedAddress = reset.address
             mark(returnedToMaskrom == true
-                 ? "④ reset observed — board re-enumerated"
+                 ? "④ reset observed"
                  : "④ reset NOT observed (it may still have happened; the next boot download is the real test)")
         }
         await uiTask.value   // let the decoupled UI delivery finish (overlaps the reboot above)
@@ -382,32 +391,7 @@ public actor EyescanRunner {
                        wedged: wedged,
                        cpuid: cpuid,
                        variant: variant,
-                       returnedToMaskrom: returnedToMaskrom)
+                       returnedToMaskrom: returnedToMaskrom,
+                       returnedAddress: returnedAddress)
     }
-
-    /// Was the reset OBSERVED? Returns nil when it could not be, which is not a failure.
-    ///
-    /// Two signals, either of which is positive: the device leaving the bus, or coming back on the
-    /// same socket under a new USB address. Neither is guaranteed to be visible — the gap can be
-    /// shorter than any polling interval, and the host may reassign the same address — so a
-    /// negative result means "not observed", never "did not happen". Both were measured giving
-    /// false negatives on boards that had demonstrably rebooted, so this must not be reported as a
-    /// fault: the next 0x471 boot download is the only definitive test.
-    ///
-    /// Note the device id deliberately does NOT change across re-enumeration (it names the socket,
-    /// so a board can be addressed among several of the same model), which is why the address is
-    /// tracked separately here.
-    private func deviceReset(transport: UsbTransport, device: UsbDevice) async -> Bool? {
-        try? transport.close()
-        for _ in 0..<200 {                                  // ~6 s at 30 ms, to catch a short gap
-            try? await Task.sleep(nanoseconds: 30_000_000)
-            let list = (try? transport.discoverDevices()) ?? []
-            guard let same = list.first(where: { $0.deviceID == device.deviceID }) else {
-                return true                                 // off the bus ⇒ it reset
-            }
-            if same.usbAddress != device.usbAddress { return true }
-        }
-        return nil                                          // never observed — inconclusive
-    }
-
 }

@@ -197,6 +197,19 @@ public enum RockchipPidMap {
 
 public struct UsbDevice: Identifiable, Hashable, Sendable {
     public var id: String { deviceID }
+
+    /// A transient USB address can guard a socket selection, never replace it.
+    public static func select(from devices: [UsbDevice], deviceID: String?, usbAddress: UInt8? = nil) throws -> UsbDevice {
+        let matches = devices.filter { deviceID == nil || $0.deviceID == deviceID }
+        guard let device = matches.first else { throw DDRToolError.noDevice }
+        guard matches.count == 1 else { throw DDRToolError.multipleDevices(matches.count) }
+        if let usbAddress {
+            guard deviceID != nil, (1...127).contains(usbAddress),
+                  device.usbAddress == usbAddress else { throw DDRToolError.noDevice }
+        }
+        return device
+    }
+
     public let deviceID: String
     public let vendorID: UInt16
     public let productID: UInt16

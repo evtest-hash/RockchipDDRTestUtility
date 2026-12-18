@@ -1,6 +1,6 @@
-# Rockchip DDR Test Utility for macOS
+# Rockchip DDR Test Utility
 
-A macOS native tool for testing DDR memory on Rockchip SoCs **over pure USB** — no serial/UART, no flashing, nothing written to the board's storage. The device stays in Maskrom the whole time.
+The macOS app and the macOS/Linux command-line tool test DDR memory on Rockchip SoCs **over pure USB** — no serial/UART, no flashing, nothing written to the board's storage. The device stays in Maskrom the whole time.
 
 ![Rockchip DDR Test Utility](assets/screenshot.png)
 
@@ -52,7 +52,7 @@ Without auto-detect the config must be picked by hand from the toolbar pop-up; t
 
 Release notes: [CHANGELOG.md](CHANGELOG.md) · third-party licenses: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md)
 
-## Requirements
+## macOS requirements
 
 - macOS 12.0 (Monterey) or later
 - Apple Silicon (arm64) or Intel (x86_64)
@@ -60,7 +60,7 @@ Release notes: [CHANGELOG.md](CHANGELOG.md) · third-party licenses: [THIRD-PART
 
 Nothing to install: both downloads are universal binaries with libusb linked in. Homebrew is only needed to BUILD from source.
 
-## Download
+## macOS downloads
 
 From [Releases](../../releases):
 
@@ -113,9 +113,28 @@ RockchipDDRTestUtilityCLI --eyescan               # DQ 眼图
 RockchipDDRTestUtilityCLI --help
 ```
 
-Options: `--device-id <id>` (pick one of several boards), `--detect-cfg <path>` (override the detect cfg), `--eye-timeout <seconds>`, `--json`, `--quiet`.
+Additional options include `--detect-cfg <path>`, `--eye-timeout <seconds>`, `--json` and `--quiet`.
 
-Those four commands are all of them — the diagnostic modes that existed while the USB layer was being brought up (`--cfg`, `--repeat`, `--probe-bulk`) are gone, so every command is inside the JSON contract below.
+### Selecting the same USB socket across commands
+
+Run `--list --json` and select a board by `deviceID`. With multiple boards,
+tests require an explicit `--device-id`. Pass the corresponding `usbAddress`
+(1–127) as well to reject a stale enumeration. The address is only meaningful
+on its USB bus and requires `--device-id`.
+
+For example, if the list shows address 6 on this socket, run
+
+```bash
+RockchipDDRTestUtilityCLI --detect --device-id 001-1.1-2207-350A-NA --usb-address 6 --json
+```
+
+The result reports the initial `usbAddress`. After a reset, use
+`returnedAddress` for the next command on the same `deviceID`. This field
+appears only when the tool observes the device return to Maskrom on that
+socket. If it is missing, enumerate again and verify the target before
+continuing. An eye scan can report `rebootedToMaskrom` on disconnect alone.
+Keep the board connected and reserve its socket throughout the sequence.
+USB addresses can be reused and do not identify the board permanently.
 
 ### Machine-readable output
 
@@ -134,6 +153,7 @@ RockchipDDRTestUtilityCLI --solder --json
   "elapsedMs": 12345,
   "soc": "RK3568&RK3566", "pid": "0x350A", "device": "…",
   "cpuid": "4d344e…", "serial": "587dc6a514453616", "chipVariant": "RK3566",
+  "deviceID": "001-1.1-2207-350A-NA", "usbAddress": 6, "returnedAddress": 7,
   "rebootedToMaskrom": true,
   "detect":  { "pass": true, "tier": "uniqueByCoarse",
                "type": "LPDDR4", "capacityMB": 4096, "channels": 1, "csPerDie": 2,
@@ -145,7 +165,7 @@ RockchipDDRTestUtilityCLI --solder --json
 }
 ```
 
-`--eyescan` fills `eyescan: { pass, completed, wedged, bytes, transcript }` instead; `--list` fills `devices: [ { deviceID, vid, pid, name, soc } ]`. Keys whose value is null are omitted entirely.
+`--eyescan` fills `eyescan: { pass, completed, wedged, bytes, transcript }` instead; `--list` fills `devices: [ { deviceID, usbAddress, vid, pid, name, soc } ]`. Keys whose value is null are omitted entirely.
 
 ### Exit codes
 
@@ -163,7 +183,49 @@ Exit `1` always carries an `errorCode`, one of: `badArgument` · `noDevice` · `
 
 The distinction is what makes `2` trustworthy: a USB stall mid-test, a missing cfg, or an eye-scan timeout can no longer scrap a good board. `--detect` failing to match any cfg *is* a `2` — the cfg library covers every shipped DRAM combination, so a zero-match means the geometry read back doesn't correspond to a real part.
 
+## CI artifacts and Linux installation
+
+Download the artifacts from a successful [Actions run](../../actions/workflows/build.yml)
+on `feat/linux-cross-platform`. Branch builds produce test artifacts only.
+
+| Artifact | Files, each with a SHA-256 checksum |
+|---|---|
+| `macos-universal` | GUI DMG and CLI tar.gz for Apple Silicon and Intel |
+| `linux-arm64` | `RockchipDDRTestUtilityCLI-linux-arm64.tar.xz` |
+| `linux-x86_64` | `RockchipDDRTestUtilityCLI-linux-x86_64.tar.xz` |
+
+On Debian or Ubuntu, unpack the downloaded artifact in a dedicated directory.
+For ARM64, run the following commands. Use `x86_64` in the filename on Intel or AMD hosts.
+
+```sh
+sudo apt install libusb-1.0-0 xz-utils
+archive=RockchipDDRTestUtilityCLI-linux-arm64.tar.xz
+sha256sum -c "$archive.sha256"
+tar -xJf "$archive"
+./RockchipDDRTestUtilityCLI --list --json
+```
+
+Keep the supplied `DDRTestFiles/` directory beside the executable. The Linux CLI
+includes the Swift runtime and uses the system libusb. Give the operator
+read/write access to the target USB devices through the host's udev rules.
+
 ## Build from Source
+
+### Linux CLI
+
+CI uses Swift 6.4.4. Install Swift and its [Linux system dependencies](https://www.swift.org/install/linux/tarball/).
+On Debian or Ubuntu, run the following from the repository root.
+
+```sh
+sudo apt install pkg-config libusb-1.0-0-dev xz-utils python3
+swift test
+./scripts/package-linux.sh
+./scripts/smoke-cli.sh RockchipDDRTestUtilityCLI-linux-*.tar.xz
+```
+
+The script creates the native archive and checksum in the repository root.
+
+### macOS GUI and CLI
 
 ```bash
 brew install libusb
@@ -206,7 +268,7 @@ DDRTestFiles/
 1. App bundle: `Contents/Resources/DDRTestFiles/` (DMG install)
 2. Executable directory: `DDRTestFiles/` next to the binary (CLI / development)
 3. Current working directory: `./DDRTestFiles/`
-4. Compiled-in fallback: the CLI embeds the whole library, extracted on demand — this is what makes the standalone CLI a single file. A real on-disk directory always wins.
+4. Compiled-in fallback: the macOS CLI embeds the whole library, extracted on demand — this is what makes the standalone CLI a single file. A real on-disk directory always wins.
 
 ## DDR Auto-Detect
 

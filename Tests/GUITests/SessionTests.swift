@@ -50,9 +50,9 @@ final class SessionTests: XCTestCase {
         XCTAssertFalse(vm.isRunning || vm.isDetecting)
     }
 
-    private func board(_ id: String) -> UsbDevice {
+    private func board(_ id: String, address: UInt8 = 0) -> UsbDevice {
         UsbDevice(deviceID: id, vendorID: 0x2207, productID: 0x350E,
-                  productName: "RK3576", serialNumber: nil, socName: "RK3576")
+                  productName: "RK3576", serialNumber: nil, socName: "RK3576", usbAddress: address)
     }
 }
 
@@ -216,6 +216,24 @@ extension SessionTests {
 
         XCTAssertEqual(vm.selectedDeviceID, "a")
         XCTAssertEqual(vm.devices.count, 2)
+    }
+
+    func testAddressChangeInvalidatesDetectionOnlyOnTheSelectedSocket() {
+        let vm = MainViewModel()
+        vm.applyDeviceSet([board("a", address: 2), board("b", address: 3)])
+        vm.selectedDeviceID = "b"
+        vm.selectedFileID = "previous.cfg"
+        vm.connection = MainViewModel.Connection(deviceID: "b", transport: nil,
+                                                 needsBoot: false, probed: true)
+
+        vm.applyDeviceSet([board("a", address: 4), board("b", address: 3)])
+        XCTAssertTrue(vm.connection.probed)
+        XCTAssertFalse(vm.connection.needsBoot)
+        vm.applyDeviceSet([board("a", address: 4), board("b", address: 5)])
+        XCTAssertEqual(vm.selectedDeviceID, "b")
+        XCTAssertTrue(vm.connection.needsBoot)
+        XCTAssertFalse(vm.connection.probed)
+        XCTAssertNil(vm.selectedFileID)
     }
 
     func testTheFirstBoardIsSelectedBecauseThereIsNothingElseToPick() {

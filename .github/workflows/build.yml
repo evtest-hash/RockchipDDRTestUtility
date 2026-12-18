@@ -2,48 +2,90 @@ name: Build & Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    branches: [main, feat/linux-cross-platform]
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build:
+  macos:
+    name: macOS universal GUI and CLI
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-
-      - name: Install libusb
-        run: brew install libusb
-
-      - name: Generate embedded cfg blob
-        run: bash scripts/embed_cfgs.sh
-
-      - name: Run tests
-        run: swift test
-
-      - name: Build universal DMG + standalone CLI
-        run: bash scripts/package.sh
-
-      - name: Upload DMG artifact
-        uses: actions/upload-artifact@v4
+      - run: brew install libusb
+      - run: bash scripts/embed_cfgs.sh
+      - run: swift test
+      - name: Package and check universal binaries
+        run: |
+          bash scripts/package.sh
+          for file in RockchipDDRTestUtility.dmg RockchipDDRTestUtilityCLI-macos.tar.gz; do
+            shasum -a 256 "$file" > "$file.sha256"
+          done
+          hdiutil verify RockchipDDRTestUtility.dmg
+          scripts/smoke-cli.sh RockchipDDRTestUtilityCLI-macos.tar.gz
+      - uses: actions/upload-artifact@v4
         with:
-          name: RockchipDDRTestUtility
-          path: RockchipDDRTestUtility.dmg
+          name: macos-universal
+          path: |
+            RockchipDDRTestUtility.dmg*
+            RockchipDDRTestUtilityCLI-macos.tar.gz*
+          if-no-files-found: error
 
-      - name: Upload CLI artifact
-        uses: actions/upload-artifact@v4
+  linux:
+    name: Linux ${{ matrix.arch }} CLI
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: swift:6.4.4-noble
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install dependencies
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends libusb-1.0-0-dev pkg-config xz-utils python3
+          swift --version
+      - run: swift test
+      - run: scripts/package-linux.sh
+      - run: scripts/smoke-cli.sh RockchipDDRTestUtilityCLI-linux-${{ matrix.arch }}.tar.xz
+      - uses: actions/upload-artifact@v4
         with:
-          name: RockchipDDRTestUtilityCLI
-          path: RockchipDDRTestUtilityCLI-macos.tar.gz
+          name: linux-${{ matrix.arch }}
+          path: RockchipDDRTestUtilityCLI-linux-${{ matrix.arch }}.tar.xz*
+          if-no-files-found: error
 
-      - name: Create GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [macos, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
         with:
-          files: |
-            RockchipDDRTestUtility.dmg
-            RockchipDDRTestUtilityCLI-macos.tar.gz
+          fetch-depth: 0
+      - name: Require a tag on merged main history
+        run: git merge-base --is-ancestor HEAD origin/main
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Verify all release files
+        working-directory: artifacts
+        run: |
+          for file in RockchipDDRTestUtility.dmg RockchipDDRTestUtilityCLI-macos.tar.gz RockchipDDRTestUtilityCLI-linux-{arm64,x86_64}.tar.xz; do
+            sha256sum -c "$file.sha256"
+          done
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          fail_on_unmatched_files: true
           generate_release_notes: true

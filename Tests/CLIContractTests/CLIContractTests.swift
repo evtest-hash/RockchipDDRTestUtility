@@ -16,6 +16,21 @@ final class CLIContractTests: XCTestCase {
 
     /// The documented rule. `exit 2` is the only one that scraps a board, which
     /// is why it must mean "a verdict was produced AND it was bad".
+    func testConflictingModesAreRejected() {
+        XCTAssertThrowsError(try CLIArguments.parse(["x", "--solder", "--detect"]))
+        XCTAssertThrowsError(try CLIArguments.parse(["x", "--list", "--eyescan"]))
+    }
+
+    func testMissingConfigLibraryIsNotABoardFailure() {
+        let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        XCTAssertThrowsError(try RockchipDDRTestUtilityCLI.solderConfigs(root: missing, pid: 0x350A)) {
+            XCTAssertEqual(CLIErrorCode.classify($0), .cfgNotFound)
+        }
+        XCTAssertThrowsError(try RockchipDDRTestUtilityCLI.solderConfigs(root: missing, pid: 0xffff)) {
+            XCTAssertEqual(CLIErrorCode.classify($0), .unsupportedSoc)
+        }
+    }
+
     func testExitCodeTruthTable() {
         XCTAssertEqual(CLIExit.from(pass: true, errorCode: nil).rawValue, 0)
         XCTAssertEqual(CLIExit.from(pass: false, errorCode: nil).rawValue, 2)
@@ -109,6 +124,56 @@ final class CLIContractTests: XCTestCase {
         XCTAssertTrue(a.quiet)
     }
 
+    func testAddressRequiresADeviceAndOneValidValue() throws {
+        for address in ["0", "128", "256", "-1", "0x05", "", "5.5"] {
+            XCTAssertThrowsError(try CLIArguments.parse(["x", "--detect", "--device-id", "A",
+                                                         "--usb-address", address]), address)
+        }
+        for args in [["--detect", "--usb-address", "4"],
+                     ["--list", "--device-id", "A", "--usb-address", "4"],
+                     ["--solder", "--device-id", "A", "--usb-address"],
+                     ["--solder", "--device-id", "A", "--device-id", "B"],
+                     ["--eyescan", "--device-id", "A", "--usb-address", "4", "--usb-address", "5"]] {
+            XCTAssertThrowsError(try CLIArguments.parse(["x"] + args))
+        }
+        for n in ["1", "127"] {
+            let a = try CLIArguments.parse(["x", "--usb-address", n, "--device-id", "A", "--eyescan"])
+            XCTAssertEqual(a.usbAddress, UInt8(n))
+        }
+    }
+
+    func testAddressIsNotASocketSelector() throws {
+        func board(_ id: String, _ address: UInt8) -> UsbDevice {
+            UsbDevice(deviceID: id, vendorID: 0x2207, productID: 0x350a, productName: "RK3566",
+                      serialNumber: nil, usbAddress: address)
+        }
+        let a = board("A", 6), b = board("B", 7)
+        for mode in ["--detect", "--solder", "--eyescan"] {
+            let args = try CLIArguments.parse(["x", mode, "--device-id", "A", "--usb-address", "6"])
+            XCTAssertEqual(try args.selectDevice(from: [b, a]), a)
+            for devices in [[board("A", 7), board("B", 6)], [b], [a, a]] {
+                XCTAssertThrowsError(try args.selectDevice(from: devices)) {
+                    XCTAssertEqual(CLIErrorCode.classify($0), .noDevice)
+                }
+            }
+            let plain = try CLIArguments.parse(["x", mode])
+            XCTAssertEqual(try plain.selectDevice(from: [a]), a)
+            XCTAssertThrowsError(try plain.selectDevice(from: [a, b]))
+        }
+    }
+
+    func testAddressFieldsDistinguishSelectionAndReset() throws {
+        let device = UsbDevice(deviceID: "A", vendorID: 0x2207, productID: 0x350a,
+                               productName: "RK3566", serialNumber: nil, usbAddress: 6)
+        var result = CLIResult(mode: .detect, pass: true)
+        result.fill(device: device, soc: nil)
+        result.returnedAddress = 7
+        let json = try encode(result)
+        XCTAssertEqual(json["deviceID"] as? String, "A")
+        XCTAssertEqual(json["usbAddress"] as? Int, 6)
+        XCTAssertEqual(json["returnedAddress"] as? Int, 7)
+    }
+
     // MARK: - JSON shape
 
     func testVerdictFieldIsAlwaysPresentAndNamedPass() throws {
@@ -122,7 +187,7 @@ final class CLIContractTests: XCTestCase {
     func testUnknownFieldsAreOmittedRatherThanEmptied() throws {
         let json = try encode(CLIResult(mode: .detect, pass: true))
         for key in ["errorCode", "errorMessage", "cpuid", "serial", "chipVariant",
-                    "soc", "pid", "device", "rebootedToMaskrom", "detect", "solder", "eyescan"] {
+                    "soc", "pid", "device", "deviceID", "usbAddress", "returnedAddress", "rebootedToMaskrom", "detect", "solder", "eyescan"] {
             XCTAssertNil(json[key], "\(key) should be omitted when unset")
         }
     }

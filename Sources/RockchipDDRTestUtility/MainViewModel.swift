@@ -263,28 +263,7 @@ final class MainViewModel: ObservableObject {
     }
 
     func refreshDevices() async throws {
-        let transport = try makeTransport()
-        devices = try transport.discoverDevices()
-
-        // If previously selected device is gone, reset to first available
-        if let currentID = selectedDeviceID,
-           !devices.contains(where: { $0.deviceID == currentID }) {
-            selectedDeviceID = devices.first?.deviceID
-        }
-        if selectedDeviceID == nil {
-            selectedDeviceID = devices.first?.deviceID
-        }
-
-        // Take the chip from the device's socName; nil when pidToSoc has no entry
-        // for that PID, else the previous chip's cfg stays selected and runnable.
-        // Only while a device is present — unplugging keeps the list on screen.
-        if let current = devices.first(where: { $0.deviceID == selectedDeviceID }) {
-            let soc = current.socName.flatMap { $0.isEmpty ? nil : $0 }
-            if selectedSoc != soc {
-                selectedSoc = soc
-                selectedFileID = nil
-            }
-        }
+        applyDeviceSet(try makeTransport().discoverDevices())
     }
 
     /// 对当前选中的 cfg 在持久 transport 上执行焊接测试。假定已选中 cfg
@@ -335,6 +314,7 @@ final class MainViewModel: ObservableObject {
             let result = await engine.run(
                 cfgPath: selected.absolutePath,
                 selectedDeviceID: selectedDeviceID,
+                selectedUSBAddress: devices.first(where: { $0.deviceID == selectedDeviceID })?.usbAddress,
                 skipBoot: skipBoot,
                 keepTransportOpen: true
             )
@@ -361,6 +341,12 @@ final class MainViewModel: ObservableObject {
         }
 
         phase = .idle
+        // A stale selection can abort before open. Drop the transport so
+        // polling resumes even when there is no live handle to probe.
+        if overallConclusion == .inconclusive(.noDevice) || connection.transport?.isOpen != true {
+            handleDeviceLost()
+            return
+        }
         // Transport is still held (keepTransportOpen); resume the idle
         // keep-alive so the device doesn't get suspended before the next click.
         startKeepAlive()
@@ -394,8 +380,7 @@ final class MainViewModel: ObservableObject {
         // (这也是眼图的唯一清屏点:pollDevices 不再清,见其注释。)
         resetEyescanState()
 
-        // selectedDeviceID 在重枚举后可能短暂失配 → 回退到当前第一台设备。
-        guard let device = devices.first(where: { $0.deviceID == selectedDeviceID }) ?? devices.first,
+        guard let device = devices.first(where: { $0.deviceID == selectedDeviceID }),
               let payloads = eyescanPayloads() else {
             statusMessage = eyescanHelp
             return
@@ -829,7 +814,8 @@ final class MainViewModel: ObservableObject {
         guard phase == .idle else { return }
         guard connection.transport == nil else { return }
         guard let newDevices = try? makeTransport().discoverDevices() else { return }
-        guard newDevices.map(\.deviceID).sorted() != devices.map(\.deviceID).sorted() else { return }
+        // A reset can change the address without changing the socket ID.
+        guard Set(newDevices) != Set(devices) else { return }
         applyDeviceSet(newDevices)
     }
 
@@ -846,35 +832,26 @@ final class MainViewModel: ObservableObject {
     /// startEyescan)在开跑前自己清。这样设备重枚举——尤其眼图自复位回 Maskrom——
     /// 不会把刚出的结果冲掉,结果一直留到下次点「开始」。
     func applyDeviceSet(_ newDevices: [UsbDevice]) {
-        let busWentEmpty = !devices.isEmpty && newDevices.isEmpty
+        let previous = devices.first { $0.deviceID == selectedDeviceID }
+        let current = newDevices.first { $0.deviceID == selectedDeviceID }
         devices = newDevices
-
-        if busWentEmpty {
-            // 当前设备走了 → 按新连接复位,重插会重新 boot、重新探测。
+        if newDevices.isEmpty {
             resetConnectionState()
             return
         }
-        setDeviceNeedsBoot(true)
 
-        // An arrival never takes the selection: the operator's choice stands, and
-        // a first board only gets picked because there is nothing else to pick.
-        if let currentID = selectedDeviceID,
-           !devices.contains(where: { $0.deviceID == currentID }) {
-            selectedDeviceID = devices.first?.deviceID
+        // A reset or a board swap can happen between polls at the same socket.
+        if let previous, let current, previous.usbAddress != current.usbAddress {
+            resetConnectionState()
+            selectedFileID = nil
         }
-        if selectedDeviceID == nil {
-            selectedDeviceID = devices.first?.deviceID
+        selectedDeviceID = current?.deviceID ?? newDevices.first?.deviceID
+        let device = current ?? newDevices.first
+        let soc = device?.socName.flatMap { $0.isEmpty ? nil : $0 }
+        if selectedSoc != soc {
+            selectedSoc = soc
+            selectedFileID = nil
         }
-        syncSocToSelection()
-    }
-
-    /// Point the cfg list at the selected board's chip; another chip's cfg must
-    /// never stay selected.
-    private func syncSocToSelection() {
-        guard let device = devices.first(where: { $0.deviceID == selectedDeviceID }),
-              let soc = device.socName, selectedSoc != soc else { return }
-        selectedSoc = soc
-        selectedFileID = nil            // 不默认选第一个
     }
 
     private func setDeviceNeedsBoot(_ newValue: Bool) {

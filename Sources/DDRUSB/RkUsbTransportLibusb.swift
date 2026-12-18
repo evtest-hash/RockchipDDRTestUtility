@@ -1,4 +1,5 @@
 import CLibusb
+import CoreFoundation
 import DDRCore
 import Foundation
 
@@ -112,7 +113,7 @@ public final class RkUsbTransportLibusb: UsbTransport {
     private var interfaceClaimed = false
     private var bulkOutEndpoint: UInt8 = 0x02
     private var bulkInEndpoint: UInt8 = 0x81
-    private var openedDevice: UsbDevice?
+    public private(set) var openedDevice: UsbDevice?
     public var isOpen: Bool { handle != nil }
     private var tokenSeed: UInt32 = 0x13572468
     private let debugEnabled = false
@@ -146,10 +147,10 @@ public final class RkUsbTransportLibusb: UsbTransport {
     }
 
     /// Hub port chain from the root, "1.4", stable for as long as the cable stays put.
-    private static func portChain(_ dev: OpaquePointer?) -> String {
+    private static func portChain(_ dev: OpaquePointer?) -> String? {
         var ports = [UInt8](repeating: 0, count: 8)
         let n = libusb_get_port_numbers(dev, &ports, Int32(ports.count))
-        guard n > 0 else { return "0" }
+        guard n > 0 else { return nil }
         return ports.prefix(Int(n)).map(String.init).joined(separator: ".")
     }
 
@@ -185,6 +186,7 @@ public final class RkUsbTransportLibusb: UsbTransport {
 
             let bus = libusb_get_bus_number(dev)
             let addr = libusb_get_device_address(dev)
+            guard addr != 0, let ports = Self.portChain(dev) else { continue }
             let socName = RockchipPidMap.pidToSoc[descriptor.idProduct]
             let productName: String
             if let soc = socName {
@@ -209,7 +211,7 @@ public final class RkUsbTransportLibusb: UsbTransport {
             let deviceID = String(
                 format: "%03u-%@-%04X-%04X-%@",
                 bus,
-                Self.portChain(dev),
+                ports,
                 descriptor.idVendor,
                 descriptor.idProduct,
                 serialNumber ?? "NA"
@@ -247,7 +249,9 @@ public final class RkUsbTransportLibusb: UsbTransport {
             guard libusb_get_device_descriptor(dev, &descriptor) == 0 else {
                 continue
             }
-            guard descriptor.idVendor == device.vendorID, descriptor.idProduct == device.productID else {
+            guard descriptor.idVendor == device.vendorID, descriptor.idProduct == device.productID,
+                  Self.isMaskrom(bcdUSB: descriptor.bcdUSB), let ports = Self.portChain(dev),
+                  device.usbAddress != 0, libusb_get_device_address(dev) == device.usbAddress else {
                 continue
             }
 
@@ -255,7 +259,7 @@ public final class RkUsbTransportLibusb: UsbTransport {
             let candidate = String(
                 format: "%03u-%@-%04X-%04X-",
                 bus,
-                Self.portChain(dev),
+                ports,
                 descriptor.idVendor,
                 descriptor.idProduct
             )
@@ -265,6 +269,11 @@ public final class RkUsbTransportLibusb: UsbTransport {
                 guard rc == 0, let handleCandidate else {
                     throw makeUSBError("libusb_open failed for selected device", code: rc)
                 }
+                if let serial = device.serialNumber,
+                   descriptor.iSerialNumber == 0 || readSerialNumber(handle: handleCandidate, index: descriptor.iSerialNumber) != serial {
+                    libusb_close(handleCandidate)
+                    throw DDRToolError.noDevice
+                }
                 selected = handleCandidate
                 break
             }
@@ -273,7 +282,7 @@ public final class RkUsbTransportLibusb: UsbTransport {
         // No fallback to "first device with this VID/PID": with several boards of
         // one model attached that silently opens an arbitrary one.
         guard let selected else {
-            throw DDRToolError.transportError("Failed to open USB device \(device.deviceID)")
+            throw DDRToolError.noDevice
         }
 
         handle = selected

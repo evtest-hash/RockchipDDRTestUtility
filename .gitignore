@@ -18,3 +18,7 @@ RockchipDDRTestUtilityCLI-macos.tar.gz
 
 # Local design docs / specs / plans — dev-only, not shipped
 /docs/
+
+RockchipDDRTestUtilityCLI-linux-*.tar.xz
+RockchipDDRTestUtilityCLI-*.sha256
+RockchipDDRTestUtility.dmg.sha256

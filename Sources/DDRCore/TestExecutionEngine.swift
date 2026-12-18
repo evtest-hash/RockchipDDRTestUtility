@@ -38,7 +38,9 @@ public actor TestExecutionEngine {
     /// (default `nil` → `defaultBootSettleDelayMs`, 1000ms — the value the real
     /// soldering test relies on). DDR auto-detect passes a shorter value because
     /// the DDR Test Tool Boot comes up fast and a missed drain is retried anyway.
-    public func run(cfgPath: String, selectedDeviceID: String? = nil, skipBoot: Bool = false, keepTransportOpen: Bool = false, bootSettleMs: UInt64? = nil) async -> ExecutionResult {
+    public func run(cfgPath: String, selectedDeviceID: String? = nil, selectedUSBAddress: UInt8? = nil,
+                    skipBoot: Bool = false, keepTransportOpen: Bool = false,
+                    bootSettleMs: UInt64? = nil) async -> ExecutionResult {
         let context = RunContext(startedAt: Date())
 
         do {
@@ -47,20 +49,9 @@ public actor TestExecutionEngine {
             let plan = try parser.parse(url: URL(fileURLWithPath: cfgPath))
 
             let devices = try transport.discoverDevices()
-            if devices.isEmpty {
-                throw DDRToolError.noDevice
-            }
-
-            if let selectedDeviceID,
-               let matched = devices.first(where: { $0.deviceID == selectedDeviceID }) {
-                context.selectedDevice = matched
-            } else {
-                context.selectedDevice = devices.first
-            }
-
-            guard let selectedDevice = context.selectedDevice else {
-                throw DDRToolError.noDevice
-            }
+            let selectedDevice = try UsbDevice.select(from: devices, deviceID: selectedDeviceID,
+                                                      usbAddress: selectedUSBAddress)
+            context.selectedDevice = selectedDevice
 
             await append(context, .info, "INFO_DEVICE", "Using device \(selectedDevice.productName)")
             // Only open (which reissues SET_CONFIGURATION + claim) when a handle
@@ -69,9 +60,7 @@ public actor TestExecutionEngine {
             // after the device is booted reconfigures the pipe, which the running
             // test firmware can't service → the first bulk OUT stalls
             // (LIBUSB_ERROR_TIMEOUT). See keepTransportOpen / UsbTransport.isOpen.
-            if !transport.isOpen {
-                try transport.open(device: selectedDevice)
-            }
+            try transport.openIfNeeded(device: selectedDevice)
 
             guard !plan.items.isEmpty else {
                 throw DDRToolError.parseFailure("No test items found in cfg")

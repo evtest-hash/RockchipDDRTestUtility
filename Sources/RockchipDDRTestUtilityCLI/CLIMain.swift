@@ -4,6 +4,7 @@ import Foundation
 
 struct CLIArguments {
     var selectedDeviceID: String?
+    var usbAddress: UInt8?
     var listOnly = false
     /// DDR auto-detect: download the auto-probing rkbin DDR bin (0x471), run the
     /// osregdump probe cfg, read OS_REG over USB, decode + match a cfg.
@@ -46,10 +47,18 @@ struct CLIArguments {
             switch token {
             case "--device-id":
                 idx += 1
-                guard idx < argv.count else {
-                    throw DDRToolError.invalidFormat("Missing value for --device-id")
+                guard args.selectedDeviceID == nil, idx < argv.count, !argv[idx].isEmpty,
+                      !argv[idx].hasPrefix("-") else {
+                    throw DDRToolError.invalidFormat("Expected one value for --device-id")
                 }
                 args.selectedDeviceID = argv[idx]
+            case "--usb-address":
+                idx += 1
+                guard args.usbAddress == nil, idx < argv.count,
+                      let address = UInt8(argv[idx]), (1...127).contains(address) else {
+                    throw DDRToolError.invalidFormat("Expected one --usb-address in 1...127")
+                }
+                args.usbAddress = address
             case "--list":
                 args.listOnly = true
             case "--detect":
@@ -82,7 +91,17 @@ struct CLIArguments {
             idx += 1
         }
 
+        if [args.listOnly, args.detect, args.solder, args.eyescan].filter({ $0 }).count > 1 {
+            throw DDRToolError.invalidFormat("Choose only one of --list, --detect, --solder or --eyescan")
+        }
+        if args.usbAddress != nil && (args.selectedDeviceID == nil || args.listOnly || args.mode == .unknown) {
+            throw DDRToolError.invalidFormat("--usb-address requires --device-id and a DDR check")
+        }
         return args
+    }
+
+    func selectDevice(from devices: [UsbDevice]) throws -> UsbDevice {
+        try UsbDevice.select(from: devices, deviceID: selectedDeviceID, usbAddress: usbAddress)
     }
 }
 
@@ -125,7 +144,7 @@ enum CLIOut {
         enc.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         guard let data = try? enc.encode(value), let s = String(data: data, encoding: .utf8) else {
             fputs("Error: failed to encode the JSON result\n", stderr)
-            Foundation.exit(CLIExit.error.rawValue)
+            exit(CLIExit.error.rawValue)
         }
         print(s)
     }
@@ -216,6 +235,7 @@ struct ChannelJSON: Encodable {
 
 struct DeviceJSON: Encodable {
     let deviceID: String
+    let usbAddress: UInt8
     let vid: String
     let pid: String
     let name: String
@@ -300,6 +320,9 @@ struct CLIResult: Encodable {
     var soc: String?
     var pid: String?
     var device: String?
+    var deviceID: String?
+    var usbAddress: UInt8?
+    var returnedAddress: UInt8?
     /// Chip identity from OTP. Present whenever the mode read it and the SoC supports it.
     var cpuid: String?
     var serial: String?
@@ -337,6 +360,8 @@ struct CLIResult: Encodable {
         self.soc = (soc?.isEmpty == false) ? soc : nil
         self.pid = "0x" + String(format: "%04X", device.productID)
         self.device = device.productName
+        self.deviceID = device.deviceID
+        self.usbAddress = device.usbAddress
     }
 }
 
@@ -402,6 +427,11 @@ func printUsageAndExit() -> Never {
                           Full transcript embedded in JSON as eyescan.transcript.
       --list              list connected Rockchip devices
 
+    Device selection:
+      --device-id <id>        required when several devices are connected
+      --usb-address <1-127>   require the same enumeration as --list (needs --device-id)
+                              After reset, use returnedAddress for the next command.
+
     Global options:
       --json          emit one JSON object on stdout; all human logs go to stderr
       --quiet         suppress progress lines (final summary still shown unless --json)
@@ -422,7 +452,7 @@ func printUsageAndExit() -> Never {
       RockchipDDRTestUtilityCLI --eyescan --json
     """
     print(usage)
-    Foundation.exit(CLIExit.pass.rawValue)
+    exit(CLIExit.pass.rawValue)
 }
 
 @main
@@ -438,16 +468,18 @@ struct RockchipDDRTestUtilityCLI {
         var out = result
         out.elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
         CLIOut.result(out)
-        Foundation.exit(CLIExit.from(pass: out.pass, errorCode: out.errorCode).rawValue)
+        exit(CLIExit.from(pass: out.pass, errorCode: out.errorCode).rawValue)
     }
 
     static func main() async {
         _ = startedAt                     // force the lazy static now — see its doc comment
         setvbuf(stdout, nil, _IOLBF, 0)   // line-buffer so piped progress shows live
+        #if os(macOS)
         // Single-file fallback: if no DDRTestFiles/ is found on disk, extract the
         // compiled-in cfg library. Consulted only after makeDefaultRootURL's disk
         // probes, so a real on-disk directory still wins (see EmbeddedCfgs).
         CfgRepository.embeddedRootProvider = { EmbeddedCfgs.rootURL() }
+        #endif
 
         // Pre-scan for the output flags BEFORE parsing, so an argument error still
         // honours --json. Previously CLIOut.json was set after parse(), which made
@@ -477,6 +509,14 @@ struct RockchipDDRTestUtilityCLI {
         }
     }
 
+    // An incomplete Linux installation must never turn into a failed board.
+    static func solderConfigs(root: URL, pid: UInt16) throws -> (String, [TestFileEntry]) {
+        guard let soc = DetectProfiles.forPID(pid)?.soc else { throw DetectError.unsupportedSoc }
+        let files = try CfgRepository(rootURL: root).discoverTestFiles().filter { $0.socName == soc }
+        guard !files.isEmpty else { throw DDRToolError.fileNotFound(root.appendingPathComponent(soc).path) }
+        return (soc, files)
+    }
+
     // MARK: - list
 
     static func runList(args: CLIArguments) throws -> CLIResult {
@@ -484,7 +524,7 @@ struct RockchipDDRTestUtilityCLI {
         let devices = try transport.discoverDevices()
         CLIOut.log("Discovered \(devices.count) Rockchip device(s)")
         for (idx, d) in devices.enumerated() {
-            CLIOut.log("[\(idx)] id=\(d.deviceID) vid=0x\(hex16(d.vendorID)) pid=0x\(hex16(d.productID)) name=\(d.productName)")
+            CLIOut.log("[\(idx)] id=\(d.deviceID) address=\(d.usbAddress) vid=0x\(hex16(d.vendorID)) pid=0x\(hex16(d.productID)) name=\(d.productName)")
         }
         // An empty bus is `noDevice`, not a pass: a production script that treats
         // "listed nothing" as success would silently skip the whole board.
@@ -492,7 +532,8 @@ struct RockchipDDRTestUtilityCLI {
                             errorCode: devices.isEmpty ? .noDevice : nil,
                             errorMessage: devices.isEmpty ? "No device found" : nil)
         out.devices = devices.map {
-            DeviceJSON(deviceID: $0.deviceID, vid: "0x" + hex16($0.vendorID),
+            DeviceJSON(deviceID: $0.deviceID, usbAddress: $0.usbAddress,
+                       vid: "0x" + hex16($0.vendorID),
                        pid: "0x" + hex16($0.productID), name: $0.productName,
                        soc: DetectProfiles.forPID($0.productID)?.soc ?? $0.socName)
         }
@@ -506,10 +547,7 @@ struct RockchipDDRTestUtilityCLI {
     /// item base) → run. No per-bin flags: everything comes from the packaged cfg.
     static func runEyescan(args: CLIArguments) async throws -> CLIResult {
         let transport = try RkUsbTransportLibusb()
-        let devices = try transport.discoverDevices()
-        guard let device = chooseDevice(from: devices, selectedDeviceID: args.selectedDeviceID) else {
-            throw DDRToolError.noDevice
-        }
+        let device = try args.selectDevice(from: transport.discoverDevices())
         let soc = DetectProfiles.forPID(device.productID)?.soc ?? device.socName ?? ""
         CLIOut.log("Device: \(device.productName) soc=\(soc) pid=0x\(hex16(device.productID))")
 
@@ -593,6 +631,7 @@ struct RockchipDDRTestUtilityCLI {
         out.serial = outcome.cpuid.flatMap(ChipIdentity.serial(fromCpuid:))
         out.fill(variant: outcome.variant)
         out.rebootedToMaskrom = outcome.returnedToMaskrom
+        out.returnedAddress = outcome.returnedAddress
         out.eyescan = EyescanJSON(pass: pass, completed: outcome.completedViaStatus && report.scanCompleted,
                                   wedged: outcome.wedged, bytes: transcript.utf8.count,
                                   transcript: transcript)
@@ -605,9 +644,18 @@ struct RockchipDDRTestUtilityCLI {
         private var bytes = 0
         private var nextBeat = 5.0
         private let ph: FileHandle?
-        init(partialPath: String = "/tmp/eyescan_partial.txt") {
-            FileManager.default.createFile(atPath: partialPath, contents: nil)
-            ph = try? FileHandle(forWritingTo: URL(fileURLWithPath: partialPath))
+        // Keep a per-process partial transcript if the CLI is killed mid-scan.
+        private let partial = FileManager.default.temporaryDirectory
+            .appendingPathComponent("eyescan-\(UUID().uuidString).txt")
+        init() {
+            let created = FileManager.default.createFile(atPath: partial.path, contents: nil,
+                                                         attributes: [.posixPermissions: 0o600])
+            ph = created ? try? FileHandle(forWritingTo: partial) : nil
+            if ph != nil { CLIOut.log("Partial eye-scan transcript: \(partial.path)") }
+        }
+        deinit {
+            try? ph?.close()
+            try? FileManager.default.removeItem(at: partial)
         }
         func note(_ chunk: String, since start: Date) {
             lock.lock(); defer { lock.unlock() }
@@ -625,16 +673,11 @@ struct RockchipDDRTestUtilityCLI {
 
     static func runDetect(args: CLIArguments) async throws -> CLIResult {
         let transport = try RkUsbTransportLibusb()
-        let devices = try transport.discoverDevices()
-        guard let device = chooseDevice(from: devices, selectedDeviceID: args.selectedDeviceID) else {
-            throw DDRToolError.noDevice
-        }
+        let device = try args.selectDevice(from: transport.discoverDevices())
         CLIOut.log("Device: \(device.productName) soc=\(device.socName ?? "?") pid=0x\(hex16(device.productID))")
 
         let root = CfgRepository.makeDefaultRootURL()
-        let socName = DetectProfiles.forPID(device.productID)?.soc ?? device.socName ?? ""
-        let socFiles = ((try? CfgRepository(rootURL: root).discoverTestFiles()) ?? [])
-            .filter { $0.socName == socName }
+        let (socName, socFiles) = try solderConfigs(root: root, pid: device.productID)
 
         // The self-contained detect cfg (rkbin DDR bin + Boot + osregdump +
         // reboot) lives in the SoC's DDRTestFiles dir alongside the real test
@@ -685,6 +728,7 @@ struct RockchipDDRTestUtilityCLI {
         result.serial = out.cpuid.flatMap(ChipIdentity.serial(fromCpuid:))
         result.fill(variant: out.variant)
         result.rebootedToMaskrom = out.rebootedToMaskrom
+        result.returnedAddress = out.returnedAddress
         result.detect = DetectJSON.from(out, cfg: matched?.displayName)
         return result
     }
@@ -694,16 +738,11 @@ struct RockchipDDRTestUtilityCLI {
     /// detect → test on ONE transport, then reboot to bootrom.
     static func runSolder(args: CLIArguments) async throws -> CLIResult {
         let transport = try RkUsbTransportLibusb()
-        let devices = try transport.discoverDevices()
-        guard let device = chooseDevice(from: devices, selectedDeviceID: args.selectedDeviceID) else {
-            throw DDRToolError.noDevice
-        }
+        let device = try args.selectDevice(from: transport.discoverDevices())
         CLIOut.log("Device: \(device.productName) soc=\(device.socName ?? "?") pid=0x\(hex16(device.productID))")
 
         let root = CfgRepository.makeDefaultRootURL()
-        let socName = DetectProfiles.forPID(device.productID)?.soc ?? device.socName ?? ""
-        let socFiles = ((try? CfgRepository(rootURL: root).discoverTestFiles()) ?? [])
-            .filter { $0.socName == socName }
+        let (socName, socFiles) = try solderConfigs(root: root, pid: device.productID)
         let resourcesDir = args.detectCfgPath.map { URL(fileURLWithPath: ($0 as NSString).deletingLastPathComponent) }
             ?? root.appendingPathComponent(socName)
 
@@ -730,11 +769,11 @@ struct RockchipDDRTestUtilityCLI {
             CLIOut.summary(ambiguous
                 ? "Ambiguous match (\(out.candidates.count) cfgs) — cannot auto-test; pick a cfg manually."
                 : "No cfg matches the decoded geometry — FAIL (DDR uninitialised or defective).")
-            let rebooted = await detector.rebootToMaskrom(transport: transport, device: device)
+            result.returnedAddress = await detector.rebootToMaskromAddress(transport: transport, device: device)
             try? transport.close()
             result.errorCode = ambiguous ? .ambiguousCfg : nil
             result.errorMessage = ambiguous ? "\(out.candidates.count) cfgs match; none uniquely" : nil
-            result.rebootedToMaskrom = rebooted
+            result.rebootedToMaskrom = result.returnedAddress != nil
             result.detect = DetectJSON.from(out, cfg: nil)
             return result
         }
@@ -748,7 +787,8 @@ struct RockchipDDRTestUtilityCLI {
         }
         let run = await engine.run(
             cfgPath: matched.absolutePath,
-            selectedDeviceID: args.selectedDeviceID,
+            selectedDeviceID: device.deviceID,
+            selectedUSBAddress: device.usbAddress,
             skipBoot: true,
             keepTransportOpen: true   // keep open so we can reboot to bootrom below
         )
@@ -758,8 +798,8 @@ struct RockchipDDRTestUtilityCLI {
         // Return the device to a clean bootrom. The CLI is one-shot with no persistent keep-alive
         // handle (unlike the GUI), so leaving it in the resident test-firmware state is fragile —
         // reboot so the next operation starts from maskrom. Runs the SoC's detect-cfg reboot payload.
-        let rebooted = await detector.rebootToMaskrom(transport: transport, device: device)
-        CLIOut.summary("=== reboot to bootrom: \(rebooted ? "OK (re-enumerated in maskrom)" : "sent") ===")
+        result.returnedAddress = await detector.rebootToMaskromAddress(transport: transport, device: device)
+        CLIOut.summary("=== reboot to bootrom: \(result.returnedAddress != nil ? "OK (re-enumerated in maskrom)" : "sent") ===")
 
         // A transport/cfg failure means the DDR was never judged — exit 1. ONLY
         // FailureKind.deviceVerdict (resultCode != 0) yields exit 2.
@@ -772,7 +812,7 @@ struct RockchipDDRTestUtilityCLI {
         }
         result.errorMessage = result.errorCode == nil ? nil
             : run.logs.last(where: { $0.level == .error })?.message
-        result.rebootedToMaskrom = rebooted
+        result.rebootedToMaskrom = result.returnedAddress != nil
         result.detect = DetectJSON.from(out, cfg: matched.displayName)
         result.solder = SolderJSON(pass: pass, cfg: matched.displayName,
                                    bootSucceeded: run.bootSucceeded,
@@ -784,13 +824,5 @@ struct RockchipDDRTestUtilityCLI {
 
     private static func hex16(_ value: UInt16) -> String {
         String(format: "%04X", value)
-    }
-
-    private static func chooseDevice(from devices: [UsbDevice], selectedDeviceID: String?) -> UsbDevice? {
-        if devices.isEmpty { return nil }
-        if let selectedDeviceID {
-            return devices.first(where: { $0.deviceID == selectedDeviceID })
-        }
-        return devices.first
     }
 }

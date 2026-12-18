@@ -7,7 +7,9 @@ public struct DetectOutcome: Sendable {
     public let geometry: DetectedGeometry
     public let candidates: [CfgAutoSelect.Candidate]
     public let matchTier: CfgAutoSelect.MatchTier
-    public let rebootedToMaskrom: Bool
+    /// Address observed on this socket after a successful reset and re-enumeration.
+    public let returnedAddress: UInt8?
+    public var rebootedToMaskrom: Bool { returnedAddress != nil }
     /// Raw CPUID from OTP; nil when unsupported or the read did not complete.
     public let cpuid: [UInt8]?
     /// Which variant of the model this chip is (RK3588S2, RK3566PRO, RK3576J …);
@@ -149,7 +151,7 @@ public actor DdrDetector {
             mark = now
         }
 
-        if !transport.isOpen { try transport.open(device: device) }
+        try transport.openIfNeeded(device: device)
 
         // ① rkbin DDR bin via 0x471 → SoC auto-detects DRAM and writes OS_REG.
         let ddrItem = CfgItem(name: "ddrbin", payloadOffset: 0, payloadLength: ddrBin.count)
@@ -262,50 +264,47 @@ public actor DdrDetector {
         // ④ reboot to maskrom, then wait for re-enumeration. Runs ONLY here,
         // explicitly, after capture — never mid-capture (the whole reason this
         // detector doesn't hand the cfg to TestExecutionEngine).
-        var rebooted = false
+        var returnedAddress: UInt8?
         if reboot, let rebootBin {
-            rebooted = (try? await rebootToMaskrom(transport: transport, payload: rebootBin,
-                                                   base: base, device: device)) ?? false
+            returnedAddress = await rebootToMaskromAddress(transport: transport, payload: rebootBin,
+                                                           base: base, device: device)
         }
-        phase(reboot ? "④ reboot + re-enum (rebooted=\(rebooted))"
+        phase(reboot ? "④ reboot + re-enum (rebooted=\(returnedAddress != nil))"
                      : "④ reboot SKIPPED (unified detect→test; transport kept open)")
         return DetectOutcome(rawOsReg: words, geometry: geo, candidates: candidates,
-                             matchTier: tier, rebootedToMaskrom: rebooted, cpuid: cpuid,
+                             matchTier: tier, returnedAddress: returnedAddress, cpuid: cpuid,
                              variant: variant)
     }
 
-    /// Reboot a RESIDENT (post-test) device back to maskrom using the SoC's detect-cfg reboot payload,
-    /// on the still-open transport. For one-shot CLI flows (`--detect-then-test`, `--cfg`) that have no
-    /// persistent keep-alive handle: leaving the device in a booted state is fragile, so the CLI
-    /// returns it to a clean bootrom. (The GUI instead holds its handle open across clicks.) Returns
-    /// whether the device re-enumerated. No-op (false) if the SoC/cfg/reboot payload is unavailable.
     public func rebootToMaskrom(transport: UsbTransport, device: UsbDevice) async -> Bool {
-        guard let profile = DetectProfiles.forPID(device.productID),
-              let plan = try? parser.parse(url: resourcesDir.appendingPathComponent(profile.detectCfgName)),
-              let rebootBin = plan.payload(named: "reboot") else { return false }
-        return (try? await rebootToMaskrom(transport: transport, payload: rebootBin,
-                                           base: plan.downloadBaseAddress, device: device)) ?? false
+        await rebootToMaskromAddress(transport: transport, device: device) != nil
     }
 
-    /// Runs the reboot-to-maskrom payload (extracted from the detect cfg) on the
-    /// already-booted device, then waits for it to drop and re-enumerate in a
-    /// fresh MASKROM. The payload writes the boot-mode magic + triggers a CRU
-    /// soft-reset and does not return, so the run "fails" mid-transfer by design.
-    private func rebootToMaskrom(transport: UsbTransport, payload: Data,
-                                 base: UInt32, device: UsbDevice) async throws -> Bool {
+    /// Reboot the resident test firmware on its existing handle. The address is
+    /// only known if the same socket returns to MASKROM within the poll window.
+    public func rebootToMaskromAddress(transport: UsbTransport, device: UsbDevice) async -> UInt8? {
+        guard let profile = DetectProfiles.forPID(device.productID),
+              let plan = try? parser.parse(url: resourcesDir.appendingPathComponent(profile.detectCfgName)),
+              let rebootBin = plan.payload(named: "reboot") else { return nil }
+        return await rebootToMaskromAddress(transport: transport, payload: rebootBin,
+                                            base: plan.downloadBaseAddress, device: device)
+    }
+
+    private func rebootToMaskromAddress(transport: UsbTransport, payload: Data,
+                                        base: UInt32, device: UsbDevice) async -> UInt8? {
+        guard transport.isOpen else { return nil }
+        if let held = transport.openedDevice, held != device { return nil }
         let item = CfgItem(name: "reboot", payloadOffset: 0, payloadLength: payload.count)
-        try? transport.downloadItem(item: item, payload: payload, address: base)
-        try? transport.runItem(item: item, address: base)   // device resets mid-transfer
-        try? transport.close()
-        // Wait for the device to drop and re-appear (fresh MASKROM).
-        for _ in 0..<40 {                              // up to ~6s
-            try? await Task.sleep(nanoseconds: 150_000_000)
-            let probe = try? RkUsbTransportLibusb()
-            if let list = try? probe?.discoverDevices(),
-               list.contains(where: { $0.productID == device.productID }) {
-                return true
-            }
+        do {
+            try transport.downloadItem(item: item, payload: payload, address: base)
+        } catch {
+            // Never execute stale RAM after a failed upload.
+            try? transport.close()
+            return nil
         }
-        return false
+        try? transport.runItem(item: item, address: base)   // device resets mid-transfer
+        let reset = await observeMaskromReset(transport: transport, device: device,
+                                              attempts: 40, intervalMs: 150)
+        return reset.address
     }
 }

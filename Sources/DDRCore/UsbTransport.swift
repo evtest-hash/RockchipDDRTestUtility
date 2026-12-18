@@ -7,6 +7,8 @@ public protocol UsbTransport {
     /// Windows, which opens its device handle once and holds it across every
     /// "start test" click so repeated bulk tests never re-configure the pipe.
     var isOpen: Bool { get }
+    /// Snapshot bound to the current handle, if the transport tracks it.
+    var openedDevice: UsbDevice? { get }
     func discoverDevices() throws -> [UsbDevice]
     func open(device: UsbDevice) throws
     func downloadBoot(item: CfgItem, payload: Data, lenientFinalChunk: Bool) throws
@@ -36,6 +38,17 @@ public protocol UsbTransport {
 
 /// Extension providing default parameter values for protocol methods.
 public extension UsbTransport {
+    var openedDevice: UsbDevice? { nil }
+
+    /// Reusing a resident boot must never route a request to another socket.
+    func openIfNeeded(device: UsbDevice) throws {
+        if !isOpen {
+            try open(device: device)
+        } else if let held = openedDevice, held != device {
+            throw DDRToolError.noDevice
+        }
+    }
+
     func downloadBoot(item: CfgItem, payload: Data) throws {
         try downloadBoot(item: item, payload: payload, lenientFinalChunk: false)
     }

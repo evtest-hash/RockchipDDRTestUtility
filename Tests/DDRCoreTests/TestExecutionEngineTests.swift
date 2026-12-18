@@ -15,6 +15,37 @@ final class TestExecutionEngineTests: XCTestCase {
         XCTAssertTrue(result.logs.contains(where: { $0.message.contains("No device") }))
     }
 
+    func testExplicitSelectionNeverFallsBackToAnotherEnumeration() async {
+        let target = UsbDevice(deviceID: "A", vendorID: 0x2207, productID: 0x350A,
+                               productName: "RK3566", serialNumber: nil, usbAddress: 6)
+        let adjacent = UsbDevice(deviceID: "B", vendorID: 0x2207, productID: 0x350A,
+                                 productName: "RK3566", serialNumber: nil, usbAddress: 5)
+        for (devices, address) in [([adjacent], 6), ([adjacent, target], 7), ([target, target], 6)] {
+            let transport = MockUsbTransport(devices: devices)
+            let engine = TestExecutionEngine(parser: CfgBinaryParser(), transport: transport)
+            let result = await engine.run(cfgPath: rk3588Fixture(), selectedDeviceID: "A",
+                                          selectedUSBAddress: UInt8(address))
+            XCTAssertEqual(result.failure, .noDevice)
+            XCTAssertEqual(transport.openCount, 0)
+            XCTAssertTrue(transport.calledPhases.isEmpty)
+        }
+    }
+
+    func testSolderRejectsAHandleBoundToAnotherSocket() async throws {
+        let target = UsbDevice(deviceID: "A", vendorID: 0x2207, productID: 0x350A,
+                               productName: "RK3566", serialNumber: nil, usbAddress: 6)
+        let adjacent = UsbDevice(deviceID: "B", vendorID: 0x2207, productID: 0x350A,
+                                 productName: "RK3566", serialNumber: nil, usbAddress: 5)
+        let transport = MockUsbTransport(devices: [adjacent, target])
+        try transport.open(device: adjacent)
+        let engine = TestExecutionEngine(parser: CfgBinaryParser(), transport: transport)
+        let result = await engine.run(cfgPath: rk3588Fixture(), selectedDeviceID: "A",
+                                      selectedUSBAddress: 6, skipBoot: true)
+        XCTAssertEqual(result.failure, .noDevice)
+        XCTAssertEqual(transport.openCount, 1)
+        XCTAssertTrue(transport.calledPhases.isEmpty)
+    }
+
     func testSuccessPath() async {
         let devices = [
             UsbDevice(deviceID: "A", vendorID: 0x2207, productID: 0x0001, productName: "RK-A", serialNumber: nil),
@@ -308,8 +339,8 @@ private final class MockUsbTransport: UsbTransport {
     var calledPhases: [String] = []
     private(set) var openCount = 0
     private(set) var closeCount = 0
-    private var opened = false
-    var isOpen: Bool { opened }
+    private(set) var openedDevice: UsbDevice?
+    var isOpen: Bool { openedDevice != nil }
     private var readyCallCount = 0
 
     init(devices: [UsbDevice], failPhase: String? = nil, failRunResult: Bool = false,
@@ -326,7 +357,7 @@ private final class MockUsbTransport: UsbTransport {
     }
 
     func open(device: UsbDevice) throws {
-        opened = true
+        openedDevice = device
         openCount += 1
     }
 
@@ -366,12 +397,12 @@ private final class MockUsbTransport: UsbTransport {
     }
 
     func close() throws {
-        opened = false
+        openedDevice = nil
         closeCount += 1
     }
 
     private func phase(_ name: String) throws {
-        guard opened else {
+        guard isOpen else {
             throw DDRToolError.transportError("device not open")
         }
         calledPhases.append(name)
