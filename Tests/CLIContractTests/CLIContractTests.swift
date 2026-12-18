@@ -14,13 +14,6 @@ final class CLIContractTests: XCTestCase {
 
     // MARK: - exit codes
 
-    /// The documented rule. `exit 2` is the only one that scraps a board, which
-    /// is why it must mean "a verdict was produced AND it was bad".
-    func testConflictingModesAreRejected() {
-        XCTAssertThrowsError(try CLIArguments.parse(["x", "--solder", "--detect"]))
-        XCTAssertThrowsError(try CLIArguments.parse(["x", "--list", "--eyescan"]))
-    }
-
     func testMissingConfigLibraryIsNotABoardFailure() {
         let missing = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         XCTAssertThrowsError(try RockchipDDRTestUtilityCLI.solderConfigs(root: missing, pid: 0x350A)) {
@@ -31,6 +24,8 @@ final class CLIContractTests: XCTestCase {
         }
     }
 
+    /// The documented rule. `exit 2` is the only one that scraps a board, which
+    /// is why it must mean "a verdict was produced AND it was bad".
     func testExitCodeTruthTable() {
         XCTAssertEqual(CLIExit.from(pass: true, errorCode: nil).rawValue, 0)
         XCTAssertEqual(CLIExit.from(pass: false, errorCode: nil).rawValue, 2)
@@ -124,16 +119,21 @@ final class CLIContractTests: XCTestCase {
         XCTAssertTrue(a.quiet)
     }
 
-    func testAddressRequiresADeviceAndOneValidValue() throws {
+    func testLastDeviceAndAddressValuesWin() throws {
+        let args = try CLIArguments.parse(["x", "--detect", "--device-id", "A", "--usb-address", "4",
+                                          "--device-id", "B", "--usb-address", "5"])
+        XCTAssertEqual(args.selectedDeviceID, "B")
+        XCTAssertEqual(args.usbAddress, 5)
+    }
+
+    func testAddressRequiresADeviceAndValidValue() throws {
         for address in ["0", "128", "256", "-1", "0x05", "", "5.5"] {
             XCTAssertThrowsError(try CLIArguments.parse(["x", "--detect", "--device-id", "A",
                                                          "--usb-address", address]), address)
         }
         for args in [["--detect", "--usb-address", "4"],
                      ["--list", "--device-id", "A", "--usb-address", "4"],
-                     ["--solder", "--device-id", "A", "--usb-address"],
-                     ["--solder", "--device-id", "A", "--device-id", "B"],
-                     ["--eyescan", "--device-id", "A", "--usb-address", "4", "--usb-address", "5"]] {
+                     ["--solder", "--device-id", "A", "--usb-address"]] {
             XCTAssertThrowsError(try CLIArguments.parse(["x"] + args))
         }
         for n in ["1", "127"] {

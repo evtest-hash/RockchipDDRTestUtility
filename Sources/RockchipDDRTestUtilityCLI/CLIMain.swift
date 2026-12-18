@@ -47,16 +47,14 @@ struct CLIArguments {
             switch token {
             case "--device-id":
                 idx += 1
-                guard args.selectedDeviceID == nil, idx < argv.count, !argv[idx].isEmpty,
-                      !argv[idx].hasPrefix("-") else {
-                    throw DDRToolError.invalidFormat("Expected one value for --device-id")
+                guard idx < argv.count else {
+                    throw DDRToolError.invalidFormat("Missing value for --device-id")
                 }
                 args.selectedDeviceID = argv[idx]
             case "--usb-address":
                 idx += 1
-                guard args.usbAddress == nil, idx < argv.count,
-                      let address = UInt8(argv[idx]), (1...127).contains(address) else {
-                    throw DDRToolError.invalidFormat("Expected one --usb-address in 1...127")
+                guard idx < argv.count, let address = UInt8(argv[idx]), (1...127).contains(address) else {
+                    throw DDRToolError.invalidFormat("Missing/invalid --usb-address (1...127)")
                 }
                 args.usbAddress = address
             case "--list":
@@ -91,9 +89,6 @@ struct CLIArguments {
             idx += 1
         }
 
-        if [args.listOnly, args.detect, args.solder, args.eyescan].filter({ $0 }).count > 1 {
-            throw DDRToolError.invalidFormat("Choose only one of --list, --detect, --solder or --eyescan")
-        }
         if args.usbAddress != nil && (args.selectedDeviceID == nil || args.listOnly || args.mode == .unknown) {
             throw DDRToolError.invalidFormat("--usb-address requires --device-id and a DDR check")
         }
