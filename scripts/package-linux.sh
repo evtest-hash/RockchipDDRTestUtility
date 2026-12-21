@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build natively. Keep libusb dynamic and ship the Swift runtime inside the CLI.
+# Build natively. Embed configs and the Swift runtime. Use system libusb and liblzma.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "$(uname -s)-$(uname -m)" in
@@ -12,6 +12,6 @@ cli=RockchipDDRTestUtilityCLI
 swift build -c release --product "$cli" --static-swift-stdlib
 bin=$(swift build -c release --show-bin-path)
 archive="$cli-linux-$arch.tar.xz"
-tar -cJf "$archive" DDRTestFiles -C "$bin" "$cli"
+tar -cJf "$archive" -C "$bin" "$cli"
 sha256sum "$archive" > "$archive.sha256"
 echo "Created $archive and $archive.sha256"

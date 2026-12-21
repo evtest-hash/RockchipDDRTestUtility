@@ -469,12 +469,10 @@ struct RockchipDDRTestUtilityCLI {
     static func main() async {
         _ = startedAt                     // force the lazy static now — see its doc comment
         setvbuf(stdout, nil, _IOLBF, 0)   // line-buffer so piped progress shows live
-        #if os(macOS)
         // Single-file fallback: if no DDRTestFiles/ is found on disk, extract the
         // compiled-in cfg library. Consulted only after makeDefaultRootURL's disk
         // probes, so a real on-disk directory still wins (see EmbeddedCfgs).
         CfgRepository.embeddedRootProvider = { EmbeddedCfgs.rootURL() }
-        #endif
 
         // Pre-scan for the output flags BEFORE parsing, so an argument error still
         // honours --json. Previously CLIOut.json was set after parse(), which made

@@ -17,7 +17,15 @@ case "$archive" in
     *-linux-*.tar.xz)
         sha256sum -c "$archive.sha256"
         tar -xJf "$archive" -C "$tmp"
-        diff -qr DDRTestFiles "$tmp/DDRTestFiles"
+        test "$(tar -tJf "$archive")" = "RockchipDDRTestUtilityCLI"
+        # EmbeddedCfgsTests verify the decoded tree. Also verify that the
+        # actual release ELF contains the same blob tested by SwiftPM.
+        python3 - "$cli" <<'PYTHON'
+from pathlib import Path
+import sys
+blob = Path("Sources/CDDRBlob/ddr_cfgs.blob").read_bytes()
+assert len(blob) > 8 and blob in Path(sys.argv[1]).read_bytes()
+PYTHON
         ldd "$cli" > "$tmp/dependencies"
         cat "$tmp/dependencies"
         if grep -Eq 'not found|libswift' "$tmp/dependencies"; then exit 1; fi

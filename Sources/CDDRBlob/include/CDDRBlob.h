@@ -4,8 +4,7 @@
 #include <stddef.h>
 
 // Bounds of the embedded LZMA-compressed cfg-library blob (see blob.S).
-// The blob layout is: [u64 LE uncompressedSize][LZMA stream]; decode it
-// in-process with Apple's Compression framework (EmbeddedCfgs.swift).
+// Blob layout: [u64 LE uncompressedSize][XZ stream].
 extern const unsigned char ddr_cfgs_blob_start[];
 extern const unsigned char ddr_cfgs_blob_end[];
 
@@ -13,5 +12,9 @@ extern const unsigned char ddr_cfgs_blob_end[];
 // as a pointer, so expose it through functions).
 const unsigned char *ddr_cfgs_blob_ptr(void);
 size_t ddr_cfgs_blob_len(void);
+
+#if defined(__linux__)
+size_t ddr_cfgs_decode(unsigned char *output, size_t capacity);
+#endif
 
 #endif /* CDDRBLOB_H */

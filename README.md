@@ -198,16 +198,21 @@ On Debian or Ubuntu, unpack the downloaded artifact in a dedicated directory.
 For ARM64, run the following commands. Use `x86_64` in the filename on Intel or AMD hosts.
 
 ```sh
-sudo apt install libusb-1.0-0 xz-utils
+sudo apt install libusb-1.0-0 liblzma5 xz-utils
 archive=RockchipDDRTestUtilityCLI-linux-arm64.tar.xz
 sha256sum -c "$archive.sha256"
 tar -xJf "$archive"
 ./RockchipDDRTestUtilityCLI --list --json
 ```
 
-Keep the supplied `DDRTestFiles/` directory beside the executable. The Linux CLI
-includes the Swift runtime and uses the system libusb. Give the operator
-read/write access to the target USB devices through the host's udev rules.
+The Linux archive contains a single executable. It embeds the Swift runtime
+and the complete configuration library. You can copy the executable alone.
+The host supplies libusb and liblzma. Only unpacking the archive requires
+xz-utils. Give the operator read/write access to the target devices through udev.
+
+When a test needs the built-in files, the CLI decodes them in-process into a
+private temporary directory and removes it on normal exit. Allow about 90 MiB
+of temporary storage per active test. Listing devices skips extraction.
 
 ## Build from Source
 
@@ -217,7 +222,7 @@ CI uses Swift 6.4.4. Install Swift and its [Linux system dependencies](https://w
 On Debian or Ubuntu, run the following from the repository root.
 
 ```sh
-sudo apt install pkg-config libusb-1.0-0-dev xz-utils python3
+sudo apt install pkg-config libusb-1.0-0-dev liblzma-dev xz-utils python3
 swift test
 ./scripts/package-linux.sh
 ./scripts/smoke-cli.sh RockchipDDRTestUtilityCLI-linux-*.tar.xz
@@ -268,7 +273,12 @@ DDRTestFiles/
 1. App bundle: `Contents/Resources/DDRTestFiles/` (DMG install)
 2. Executable directory: `DDRTestFiles/` next to the binary (CLI / development)
 3. Current working directory: `./DDRTestFiles/`
-4. Compiled-in fallback: the macOS CLI embeds the whole library, extracted on demand — this is what makes the standalone CLI a single file. A real on-disk directory always wins.
+4. Both standalone CLIs embed the library and extract it on demand.
+
+The two platforms share `Sources/CDDRBlob/ddr_cfgs.blob`. After updating
+`DDRTestFiles/`, regenerate it on macOS with `bash scripts/embed_cfgs.sh`
+and commit the blob with the source files. The CLI tests compare every
+embedded file with the corresponding file in the source tree.
 
 ## DDR Auto-Detect
 

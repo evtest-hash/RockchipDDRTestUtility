@@ -51,7 +51,7 @@ jobs:
       - name: Install dependencies
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends libusb-1.0-0-dev pkg-config xz-utils python3
+          apt-get install -y --no-install-recommends libusb-1.0-0-dev liblzma-dev pkg-config xz-utils python3
           swift --version
       - run: swift test
       - run: scripts/package-linux.sh

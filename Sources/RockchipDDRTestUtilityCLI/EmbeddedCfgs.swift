@@ -1,33 +1,37 @@
 import CDDRBlob
+#if os(macOS)
 import Compression
+#else
+import Glibc
+#endif
 import Foundation
 
-/// Materializes the compiled-in cfg library so the CLI can run as a single
-/// self-contained file (no sibling DDRTestFiles/ needed). The blob is embedded
-/// via `.incbin` (CDDRBlob) as `[u64 LE uncompressedSize][LZMA stream]`, decoded
-/// IN-PROCESS with Apple's Compression framework (libcompression — a core OS
-/// library, no external tar/zstd/unzip, no child process), and written to a
-/// temp dir keyed by blob size so repeated runs reuse the extraction.
-///
-/// Wired via `CfgRepository.embeddedRootProvider`, which `makeDefaultRootURL`
-/// consults only AFTER its on-disk probes — so a real DDRTestFiles/ next to the
-/// binary (or in CWD) still wins, and this is purely the lone-binary fallback.
+/// On-disk configurations still take precedence. Both standalone CLIs read
+/// the same embedded manifest without running an external decompressor.
 enum EmbeddedCfgs {
-    /// Returns the extracted `…/DDRTestFiles` directory, or nil if the blob is
-    /// absent/corrupt. Extraction happens once; later calls reuse the temp dir.
-    static func rootURL() -> URL? {
+    static func rootURL() -> URL? { extractedRoot }
+
+    private static let extractedRoot: URL? = extract()
+
+    private static func extract() -> URL? {
         let len = ddr_cfgs_blob_len()
         guard len > 8, let raw = ddr_cfgs_blob_ptr() else { return nil }
 
+        let fm = FileManager.default
+        #if os(Linux)
+        // Avoid sharing a predictable writable tree between parallel stations.
+        let dir = fm.temporaryDirectory.appendingPathComponent("rkddr-" + UUID().uuidString)
+        let root = dir.appendingPathComponent("DDRTestFiles", isDirectory: true)
+        #else
         let dir = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("rkddr-cfgs-\(len)", isDirectory: true)
         let root = dir.appendingPathComponent("DDRTestFiles", isDirectory: true)
         let sentinel = dir.appendingPathComponent(".extracted")
-        let fm = FileManager.default
         if fm.fileExists(atPath: sentinel.path), fm.fileExists(atPath: root.path) {
             return canonical(root)   // already extracted
         }
 
+        #endif
         let blob = UnsafeBufferPointer(start: raw, count: len)
         // Header: uncompressed size (u64 LE).
         var uncompressed = 0
@@ -37,15 +41,25 @@ enum EmbeddedCfgs {
         // Decode the LZMA stream in-process.
         var manifest = [UInt8](repeating: 0, count: uncompressed)
         let written = manifest.withUnsafeMutableBufferPointer { dst -> Int in
-            compression_decode_buffer(dst.baseAddress!, dst.count,
-                                      raw + 8, len - 8, nil, COMPRESSION_LZMA)
+            #if os(Linux)
+            return ddr_cfgs_decode(dst.baseAddress!, dst.count)
+            #else
+            return compression_decode_buffer(dst.baseAddress!, dst.count,
+                                             raw + 8, len - 8, nil, COMPRESSION_LZMA)
+            #endif
         }
         guard written == uncompressed else { return nil }
 
         guard let files = parseManifest(manifest) else { return nil }
 
-        // Extract into a fresh temp dir, then drop the sentinel.
+        #if os(Linux)
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: false,
+                                   attributes: [.posixPermissions: 0o700])
+        } catch { return nil }
+        #else
         try? fm.removeItem(at: dir)
+        #endif
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
             for (rel, data) in files {
@@ -54,8 +68,17 @@ enum EmbeddedCfgs {
                                        withIntermediateDirectories: true)
                 try data.write(to: fileURL)
             }
+            #if os(Linux)
+            atexit {
+                if let root = EmbeddedCfgs.extractedRoot {
+                    try? FileManager.default.removeItem(at: root.deletingLastPathComponent())
+                }
+            }
+            #else
             fm.createFile(atPath: sentinel.path, contents: Data())
+            #endif
         } catch {
+            try? fm.removeItem(at: dir)
             return nil
         }
         return canonical(root)

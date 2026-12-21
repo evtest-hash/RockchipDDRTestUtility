@@ -1,15 +1,6 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
-#if os(macOS)
-let cliDependencies: [Target.Dependency] = ["DDRCore", "DDRUSB", "CDDRBlob"]
-let cliExcludedSources: [String] = []
-#else
-// Linux deploys the same DDRTestFiles directory beside the executable.
-let cliDependencies: [Target.Dependency] = ["DDRCore", "DDRUSB"]
-let cliExcludedSources = ["EmbeddedCfgs.swift"]
-#endif
-
 let package = Package(
     name: "RockchipDDRTestUtility",
     platforms: [
@@ -49,11 +40,13 @@ let package = Package(
                 "CLibusb",
             ]
         ),
+        .target(
+            name: "CDDRBlob",
+            linkerSettings: [.linkedLibrary("lzma", .when(platforms: [.linux]))]
+        ),
         .executableTarget(
             name: "RockchipDDRTestUtilityCLI",
-            dependencies: cliDependencies,
-            path: "Sources/RockchipDDRTestUtilityCLI",
-            exclude: cliExcludedSources
+            dependencies: ["DDRCore", "DDRUSB", "CDDRBlob"]
         ),
         .testTarget(
             name: "DDRCoreTests",
@@ -74,12 +67,6 @@ let package = Package(
 #if os(macOS)
 package.products.append(.executable(name: "RockchipDDRTestUtility", targets: ["RockchipDDRTestUtility"]))
 package.targets += [
-    // Embeds the entire DDRTestFiles/ cfg library (LZMA-compressed, ~2MB) via
-    // .incbin so the CLI can ship as ONE self-contained file. Regenerate the
-    // blob with `bash scripts/embed_cfgs.sh`.
-    .target(
-        name: "CDDRBlob"
-    ),
     .executableTarget(
         name: "RockchipDDRTestUtility",
         dependencies: [
