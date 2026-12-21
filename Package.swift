@@ -42,6 +42,7 @@ let package = Package(
         ),
         .target(
             name: "CDDRBlob",
+            cSettings: [.headerSearchPath(".")],
             linkerSettings: [.linkedLibrary("lzma", .when(platforms: [.linux]))]
         ),
         .executableTarget(
