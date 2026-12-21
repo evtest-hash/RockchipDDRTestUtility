@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.2
+
+- Added Linux CLI builds for arm64 and x86_64. The standalone CLI now embeds
+  all DDR test configurations on both Linux and macOS, so you can run it
+  without a separate `DDRTestFiles` directory.
+- `--list --json` now reports each board's `usbAddress`. Pass it with
+  `--usb-address` alongside `--device-id` to check that the board still has
+  the expected address. Using `--device-id` alone still works.
+- After a reset, `--detect`, `--solder` and `--eyescan` report `returnedAddress`
+  in the JSON output when the board reappears on the same USB port.
+
 ## 3.1
 
 - Fixed an issue where RK3288 booted from eMMC instead of returning to Maskrom after DDR detection or soldering tests when a bootable image was present on eMMC.
